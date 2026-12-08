@@ -2861,7 +2861,7 @@
           if(small.size < blob.size){
             const folder = decodeURIComponent(m[2]).split('/').slice(0, -1).join('/');
             const path = (folder ? folder + '/' : '') + 'c-' + Date.now() + '-' + Math.random().toString(36).slice(2,8) + '.' + small.name.split('.').pop();
-            const up = await sb.storage.from(bucket).upload(path, small, { contentType: small.type });
+            const up = await sb.storage.from(bucket).upload(path, small, { cacheControl: '31536000', contentType: small.type });
             if(up.error) throw up.error;
             out = { url: sb.storage.from(bucket).getPublicUrl(path).data.publicUrl, size: small.size };
           }
@@ -3181,7 +3181,7 @@
         const file = await smartCompress(original) || original;
         const ext = file.name.split('.').pop();
         const path = `${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
-        const { error: uploadError } = await sb.storage.from('product-images').upload(path, file);
+        const { error: uploadError } = await sb.storage.from('product-images').upload(path, file, { cacheControl: '31536000' });
         if(uploadError){
           showToast(uploadError.message);
           saveBtn.textContent = originalBtnText;
@@ -3208,7 +3208,7 @@
           return;
         }
         const vPath = `variant-${Date.now()}-${Math.random().toString(36).slice(2,8)}.jpg`;
-        const { error: vUpErr } = await sb.storage.from('product-images').upload(vPath, blob, { contentType: 'image/jpeg' });
+        const { error: vUpErr } = await sb.storage.from('product-images').upload(vPath, blob, { cacheControl: '31536000', contentType: 'image/jpeg' });
         if(vUpErr){
           showToast(vUpErr.message);
           saveBtn.textContent = originalBtnText;
@@ -3491,7 +3491,7 @@
 
     const ext = file.name.split('.').pop();
     const path = `logo-${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
-    const { error: uploadError } = await sb.storage.from('site-assets').upload(path, file);
+    const { error: uploadError } = await sb.storage.from('site-assets').upload(path, file, { cacheControl: '31536000' });
     if(uploadError){
       showToast(uploadError.message);
       btn.textContent = 'Upload Logo';
@@ -3543,7 +3543,7 @@
 
     const ext = file.name.split('.').pop();
     const path = `favicon-${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
-    const { error: uploadError } = await sb.storage.from('site-assets').upload(path, file);
+    const { error: uploadError } = await sb.storage.from('site-assets').upload(path, file, { cacheControl: '31536000' });
     if(uploadError){
       showToast(uploadError.message);
       btn.textContent = 'Upload Favicon';
@@ -3672,7 +3672,7 @@
 
     const ext = file.name.split('.').pop();
     const path = `desktop-${n}-${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
-    const { error: uploadError } = await sb.storage.from('hero-images').upload(path, file);
+    const { error: uploadError } = await sb.storage.from('hero-images').upload(path, file, { cacheControl: '31536000' });
     if(uploadError){
       showToast(uploadError.message);
       btn.textContent = 'Upload Desktop Image';
@@ -3720,7 +3720,7 @@
 
     const ext = file.name.split('.').pop();
     const path = `mobile-${n}-${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
-    const { error: uploadError } = await sb.storage.from('hero-images').upload(path, file);
+    const { error: uploadError } = await sb.storage.from('hero-images').upload(path, file, { cacheControl: '31536000' });
     if(uploadError){
       showToast(uploadError.message);
       btn.textContent = 'Upload Mobile Image';
@@ -3997,7 +3997,7 @@
       const ext = uploadFile.name.split('.').pop();
       const path = `${isIcon ? 'icon-' : ''}${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
 
-      const { error: uploadError } = await sb.storage.from(bucket).upload(path, uploadFile);
+      const { error: uploadError } = await sb.storage.from(bucket).upload(path, uploadFile, { cacheControl: '31536000' });
       if(uploadError){
         showToast(uploadError.message);
         btn.textContent = originalBtnText;
@@ -4113,7 +4113,7 @@
       const uploadFile = await smartCompress(bikeModelImageFile) || bikeModelImageFile;
       const ext = uploadFile.name.split('.').pop();
       const path = `${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
-      const { error: uploadError } = await sb.storage.from('bike-images').upload(path, uploadFile);
+      const { error: uploadError } = await sb.storage.from('bike-images').upload(path, uploadFile, { cacheControl: '31536000' });
       if(uploadError){
         showToast(uploadError.message);
         btn.textContent = 'Save Bike Model';
@@ -5945,7 +5945,7 @@
       var blob = await smartCompress(files[i], { jpegOnly: true });
       if(!blob){ showToast('Could not read ' + files[i].name); continue; }
       var path = 'cert-' + Date.now() + '-' + Math.random().toString(36).slice(2,8) + '.jpg';
-      var up = await sb.storage.from('gallery-images').upload(path, blob, { contentType:'image/jpeg' });
+      var up = await sb.storage.from('gallery-images').upload(path, blob, { cacheControl: '31536000', contentType:'image/jpeg' });
       if(up.error){
         if(status) status.style.display = 'none';
         showToast('Upload fail: ' + up.error.message + ' — Supabase me "gallery-images" bucket banayein (public).');
