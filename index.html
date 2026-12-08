@@ -3331,7 +3331,7 @@
     grid.innerHTML = models.length
       ? models.map(m => `
           <button class="model-card" onclick="showProducts('model',${m.id})">
-            <div class="model-card-img">${m.image_url ? `<img src="${m.image_url}" alt="${m.name}">` : 'No image'}</div>
+            <div class="model-card-img">${m.image_url ? `<img loading="lazy" src="${m.image_url}" alt="${m.name}">` : 'No image'}</div>
             <div class="model-card-name">${m.name}</div>
             <div class="model-card-brand">${m.brand}</div>
           </button>
@@ -3348,7 +3348,7 @@
       const catRow = site.categories.find(sc => sc.label === c);
       const iconInner = c === 'All'
         ? allCategoriesIcon
-        : (catRow && catRow.icon_url ? `<img src="${catRow.icon_url}" alt="">` : `<span style="font-size:14px;font-weight:700;">${c.slice(0,2).toUpperCase()}</span>`);
+        : (catRow && catRow.icon_url ? `<img loading="lazy" src="${catRow.icon_url}" alt="">` : `<span style="font-size:14px;font-weight:700;">${c.slice(0,2).toUpperCase()}</span>`);
       return `<button class="chip ${c === activeCat ? 'active' : ''}" data-cat="${c}" title="${c}" aria-label="${c}"><span class="chip-icon-box">${iconInner}</span><span class="chip-label">${c}</span></button>`;
     }).join('');
     document.querySelectorAll('#catChips .chip').forEach(btn => {
@@ -4303,7 +4303,7 @@
       const thumb = Array.isArray(p.images) && p.images.length ? p.images[0] : null;
       return `
       <div class="cart-row">
-        <div class="cart-row-media">${thumb ? `<img src="${thumb}" alt="${p.name}">` : iconSvg}</div>
+        <div class="cart-row-media">${thumb ? `<img loading="lazy" src="${thumb}" alt="${p.name}">` : iconSvg}</div>
         <div class="cart-row-info">
           <p class="name">${p.name}</p>
           ${variant ? `<p class="cart-row-variant">${variant.name}</p>` : ''}
@@ -4603,7 +4603,7 @@
     document.getElementById('rvfHeading').textContent = mine ? 'Edit your review' : 'Rate this product';
     var thumb = (Array.isArray(p.images) && p.images.length) ? p.images[0] : null;
     document.getElementById('rvfProd').innerHTML =
-      (thumb ? '<img src="' + escHtml(thumb) + '" alt="">' : '') + '<p>' + escHtml(p.name) + '</p>';
+      (thumb ? '<img loading="lazy" src="' + escHtml(thumb) + '" alt="">' : '') + '<p>' + escHtml(p.name) + '</p>';
     document.getElementById('rvfTitle').value = (mine && mine.title) ? mine.title : '';
     document.getElementById('rvfBody').value = (mine && mine.body) ? mine.body : '';
     document.getElementById('rvfImgs').value = '';
@@ -4765,7 +4765,7 @@
       var rvUid = await requireUserId();
       if(!rvUid){ showToast('Session expired - please log in again'); break; }
       var path = rvUid + '/' + Date.now() + '-' + Math.random().toString(36).slice(2,8) + '.jpg';
-      var up = await sb.storage.from('review-images').upload(path, f, { upsert: false, contentType: 'image/jpeg' });
+      var up = await sb.storage.from('review-images').upload(path, f, { cacheControl: '31536000', upsert: false, contentType: 'image/jpeg' });
       if(up.error){ showToast('Photo upload failed'); continue; }
       var pub = sb.storage.from('review-images').getPublicUrl(path);
       if(pub && pub.data && pub.data.publicUrl) rvfImageUrls.push(pub.data.publicUrl);
@@ -4785,7 +4785,7 @@
     if(!grid) return;
     var tiles = rvfImageUrls.map(function(u, i){
       return '<div class="rvf-tile">' +
-        '<img src="' + escHtml(u) + '" alt="">' +
+        '<img loading="lazy" src="' + escHtml(u) + '" alt="">' +
         '<button type="button" class="rvf-tile-del" title="Remove photo" onclick="removeReviewPhoto(' + i + ')">&times;</button>' +
         (i === 0 ? '<span class="rvf-tile-main">MAIN</span>' : '') +
       '</div>';
@@ -5164,7 +5164,7 @@
     el.classList.add('solo-mode');
     el.innerHTML = badge +
       (img
-        ? `<img src="${img}" alt="${p.name}" id="pdpMainImg" onclick="pdpImageClick(${pdpActiveImgIdx})">`
+        ? `<img loading="lazy" src="${img}" alt="${p.name}" id="pdpMainImg" onclick="pdpImageClick(${pdpActiveImgIdx})">`
         : iconSvg) +
       (many ? `
         <button class="pdp-nav prev" onclick="event.stopPropagation();stepPdpImage(-1)" aria-label="Previous photo">
@@ -5270,7 +5270,7 @@
     var tw = document.getElementById("lbThumbs");
     tw.innerHTML = multi ? lbImages.map(function(u, i){
       return '<button class="lb-thumb ' + (i === lbIndex ? "active" : "") + '" onclick="lbGo(' + i + ')">' +
-             '<img src="' + u + '" alt=""></button>';
+             '<img loading="lazy" src="' + u + '" alt=""></button>';
     }).join("") : "";
   }
   function lbTransformOnly(){
@@ -5379,7 +5379,7 @@
 
   function acctAvatarHtml(){
     var url = myProfile && myProfile.avatar_url;
-    if(url) return '<img src="' + escHtml(url) + '" alt="">';
+    if(url) return '<img loading="lazy" src="' + escHtml(url) + '" alt="">';
     return '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></svg>';
   }
 
@@ -5393,7 +5393,7 @@
       var url = myProfile && myProfile.avatar_url;
       var name = (myProfile && myProfile.full_name) || currentUser.name || "R";
       if(url){
-        dot.innerHTML = '<img src="' + escHtml(url) + '" alt="">';
+        dot.innerHTML = '<img loading="lazy" src="' + escHtml(url) + '" alt="">';
         btn.classList.add("has-photo");
       } else {
         dot.textContent = initialsOf(name);
@@ -5410,7 +5410,7 @@
     if(menuAv && logged){
       var u2 = myProfile && myProfile.avatar_url;
       menuAv.innerHTML = u2
-        ? '<img src="' + escHtml(u2) + '" style="width:100%;height:100%;object-fit:cover;border-radius:50%;">'
+        ? '<img loading="lazy" src="' + escHtml(u2) + '" style="width:100%;height:100%;object-fit:cover;border-radius:50%;">'
         : '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></svg>';
     }
   }
@@ -5496,7 +5496,7 @@
     var avPathUid = await requireUserId();
     if(!avPathUid){ showToast("Session expired - please log in again"); return; }
     var path = avPathUid + "/avatar-" + Date.now() + ".jpg";
-    var up = await sb.storage.from("avatars").upload(path, f, { upsert: true, contentType: "image/jpeg" });
+    var up = await sb.storage.from("avatars").upload(path, f, { cacheControl: '31536000', upsert: true, contentType: "image/jpeg" });
     input.value = "";
     if(up.error){ showToast("Photo upload failed"); return; }
     var pub = sb.storage.from("avatars").getPublicUrl(path);
@@ -5759,7 +5759,7 @@
 
     var thumb = (Array.isArray(p.images) && p.images.length) ? p.images[0] : null;
     document.getElementById("sharePreview").innerHTML =
-      (thumb ? '<img src="' + escHtml(thumb) + '" alt="">' : "") +
+      (thumb ? '<img loading="lazy" src="' + escHtml(thumb) + '" alt="">' : "") +
       '<div><p>' + escHtml(p.name) + '</p><span>\u20b9' + Number(p.price).toLocaleString("en-IN") + '</span></div>';
 
     var enc = encodeURIComponent;
@@ -5843,7 +5843,7 @@
     const wrap = document.getElementById('pdpThumbs');
     if(pdpImages.length <= 1){ wrap.innerHTML = ''; return; }
     wrap.innerHTML = pdpImages.map((src, i) =>
-      `<button class="pdp-thumb ${(i === pdpActiveImgIdx && !pdpVariantImg) ? 'active' : ''}" data-idx="${i}" onclick="selectPdpImage(${i})"><img src="${src}" alt="Photo ${i + 1}"></button>`
+      `<button class="pdp-thumb ${(i === pdpActiveImgIdx && !pdpVariantImg) ? 'active' : ''}" data-idx="${i}" onclick="selectPdpImage(${i})"><img loading="lazy" src="${src}" alt="Photo ${i + 1}"></button>`
     ).join('');
   }
   // Re-lay out the gallery when the window crosses the desktop breakpoint.
@@ -6239,7 +6239,7 @@
       var tkUid = await requireUserId();
       if(!tkUid){ showToast("Session expired - please log in again"); break; }
       var path = tkUid + "/" + Date.now() + "-" + Math.random().toString(36).slice(2,8) + ".jpg";
-      var up = await sb.storage.from("ticket-images").upload(path, f, { upsert: false, contentType: "image/jpeg" });
+      var up = await sb.storage.from("ticket-images").upload(path, f, { cacheControl: '31536000', upsert: false, contentType: "image/jpeg" });
       if(up.error){ showToast("Photo upload failed"); continue; }
       var pub = sb.storage.from("ticket-images").getPublicUrl(path);
       if(pub && pub.data && pub.data.publicUrl) tkImageUrls.push(pub.data.publicUrl);
@@ -6311,7 +6311,7 @@
     for(var i = 0; i < files.length; i++){
       var f = await compressTicketImage(files[i]);
       var path = uid + "/" + Date.now() + "-" + Math.random().toString(36).slice(2,8) + ".jpg";
-      var up = await sb.storage.from("ticket-images").upload(path, f, { upsert: false, contentType: "image/jpeg" });
+      var up = await sb.storage.from("ticket-images").upload(path, f, { cacheControl: '31536000', upsert: false, contentType: "image/jpeg" });
       if(up.error){ showToast("Photo upload failed"); continue; }
       var pub = sb.storage.from("ticket-images").getPublicUrl(path);
       if(pub && pub.data && pub.data.publicUrl) tkReplyUrls.push(pub.data.publicUrl);
