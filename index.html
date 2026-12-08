@@ -4675,45 +4675,81 @@
     return new Promise(function(resolve){ canvas.toBlob(resolve, type, quality); });
   }
 
-  // Same routine for review photos, ticket photos and the profile photo.
-  async function compressTicketImage(file, targetBytes){
-    return compressReviewPhoto(file, targetBytes);
-  }
+  // ---- Common auto image compressor: target 25KB - 40KB ----
+  const IMG_MIN_BYTES = 25 * 1024;
+  const IMG_MAX_BYTES = 40 * 1024;
+  // Return: compressed File, ya null agar browser image padh na sake.
+  async function smartCompress(file, opts){
+    opts = opts || {};
+    // SVG / ICO / GIF ko waise hi rehne dete hain (vector / icon / animation)
+    if(!opts.jpegOnly && /svg|icon|gif/i.test(file.type)) return file;
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    try{
+      await new Promise((ok, fail) => { img.onload = ok; img.onerror = fail; img.src = url; });
+    }catch(e){ return null; }
+    finally{ URL.revokeObjectURL(url); }
 
-  async function compressReviewPhoto(file, targetBytes){
-    if(targetBytes) RVF_TARGET_BYTES = targetBytes;
-    var im;
-    try { im = await loadImageFile(file); }
-    catch(e){ return file; }  // not decodable \u2014 let the upload decide
+    // Pehle se chhoti file ko dobara compress nahi karte (quality bachi rahe)
+    if(file.size <= IMG_MAX_BYTES && (!opts.jpegOnly || file.type === 'image/jpeg')) return file;
 
-    var maxEdges = [1280, 1024, 860, 720, 600, 480];
-    var qualities = [0.82, 0.7, 0.6, 0.5, 0.42, 0.35];
-    var canvas = document.createElement("canvas");
-    var ctx2d = canvas.getContext("2d");
-    var best = null;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const toBlob = (type, q) => new Promise(r => canvas.toBlob(r, type, q));
+    const draw = (side, white) => {
+      const s = Math.min(1, side / Math.max(img.width, img.height));
+      canvas.width = Math.max(1, Math.round(img.width * s));
+      canvas.height = Math.max(1, Math.round(img.height * s));
+      if(white){ ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    };
 
-    for(var m = 0; m < maxEdges.length; m++){
-      var maxEdge = maxEdges[m];
-      var scale = Math.min(1, maxEdge / Math.max(im.width, im.height));
-      var w = Math.max(1, Math.round(im.width * scale));
-      var h = Math.max(1, Math.round(im.height * scale));
-      canvas.width = w; canvas.height = h;
-      ctx2d.fillStyle = "#ffffff";
-      ctx2d.fillRect(0, 0, w, h);
-      ctx2d.drawImage(im, 0, 0, w, h);
-      for(var q = 0; q < qualities.length; q++){
-        var blob = await canvasToBlob(canvas, "image/jpeg", qualities[q]);
-        if(!blob) continue;
-        if(!best || blob.size < best.size) best = blob;
-        if(blob.size <= RVF_TARGET_BYTES){
-          return new File([blob], (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
-        }
-      }
+    let side = Math.min(opts.maxSide || 1600, Math.max(img.width, img.height));
+    // Transparent background (logo / PNG) ko safe rakhna hai
+    let alpha = false;
+    if(!opts.jpegOnly && file.type !== 'image/jpeg'){
+      draw(side, false);
+      const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      for(let i = 3; i < d.length; i += 4){ if(d[i] < 250){ alpha = true; break; } }
     }
-    // Could not reach the target \u2014 send the smallest version we produced.
-    if(best) return new File([best], (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
-    return file;
+    let type = 'image/jpeg';
+    if(alpha){
+      const t = await toBlob('image/webp', 0.8);
+      type = (t && t.type === 'image/webp') ? 'image/webp' : 'image/png';
+    }
+
+    let result = null;
+    while(true){
+      draw(side, !alpha);
+      let best = await toBlob(type, 0.95);
+      if(best && best.size > IMG_MAX_BYTES){
+        let lo = 0.45, hi = 0.95;
+        let low = await toBlob(type, lo);
+        if(low && low.size <= IMG_MAX_BYTES && type !== 'image/png'){
+          for(let i = 0; i < 7; i++){
+            const mid = (lo + hi) / 2;
+            const b = await toBlob(type, mid);
+            if(b.size <= IMG_MAX_BYTES){ low = b; lo = mid; if(b.size >= IMG_MIN_BYTES * 1.4) break; }
+            else hi = mid;
+          }
+        }
+        best = low;
+      }
+      if(!best) return null;
+      result = best;
+      if(best.size <= IMG_MAX_BYTES || side <= 64) break;
+      side = Math.round(side * 0.88);
+    }
+    const ext = { 'image/jpeg':'jpg', 'image/webp':'webp', 'image/png':'png' }[result.type];
+    const name = (file.name || 'photo').replace(/\.[^.]+$/, '') + '.' + ext;
+    return new File([result], name, { type: result.type });
   }
+
+  // Same routine for review photos, ticket photos and the profile photo.
+  async function compressReviewPhoto(file){
+    return await smartCompress(file, { jpegOnly: true }) || file;
+  }
+  const compressTicketImage = compressReviewPhoto;
 
   async function onReviewImagesPicked(input){
     var room = RVF_MAX_PHOTOS - rvfImageUrls.length;
@@ -4724,7 +4760,7 @@
     showToast(files.length > 1 ? 'Compressing &amp; uploading photos\u2026'.replace('&amp;','&') : 'Compressing &amp; uploading photo\u2026'.replace('&amp;','&'));
     for(var i = 0; i < files.length; i++){
       var f = files[i];
-      // Auto-compress to <=100KB, so any phone photo uploads fast and stays light.
+      // Auto-compress to 25-40KB, so any phone photo uploads fast and stays light.
       f = await compressReviewPhoto(f);
       var rvUid = await requireUserId();
       if(!rvUid){ showToast('Session expired - please log in again'); break; }
@@ -5456,7 +5492,7 @@
     if(typeof currentUser === "undefined" || !currentUser){ input.value = ""; return; }
     showToast("Uploading photo\u2026");
     // the profile photo is compressed too (a little larger target is fine here)
-    f = await compressTicketImage(f, 200 * 1024);
+    f = await compressTicketImage(f);
     var avPathUid = await requireUserId();
     if(!avPathUid){ showToast("Session expired - please log in again"); return; }
     var path = avPathUid + "/avatar-" + Date.now() + ".jpg";
@@ -6198,8 +6234,8 @@
     renderTicketPhotoGrid();
     showToast(files.length > 1 ? "Compressing & uploading photos\u2026" : "Compressing & uploading photo\u2026");
     for(var i = 0; i < files.length; i++){
-      // the same compressor the reviews use \u2014 keeps every photo under 100KB
-      var f = await compressTicketImage(files[i], 100 * 1024);
+      // the same compressor the reviews use \u2014 keeps every photo within 40KB
+      var f = await compressTicketImage(files[i]);
       var tkUid = await requireUserId();
       if(!tkUid){ showToast("Session expired - please log in again"); break; }
       var path = tkUid + "/" + Date.now() + "-" + Math.random().toString(36).slice(2,8) + ".jpg";
@@ -6273,7 +6309,7 @@
     renderReplyPhotoGrid();
     showToast(files.length > 1 ? "Compressing & uploading photos…" : "Compressing & uploading photo…");
     for(var i = 0; i < files.length; i++){
-      var f = await compressTicketImage(files[i], 100 * 1024);
+      var f = await compressTicketImage(files[i]);
       var path = uid + "/" + Date.now() + "-" + Math.random().toString(36).slice(2,8) + ".jpg";
       var up = await sb.storage.from("ticket-images").upload(path, f, { upsert: false, contentType: "image/jpeg" });
       if(up.error){ showToast("Photo upload failed"); continue; }
