@@ -1630,6 +1630,43 @@
   const SUPABASE_ANON_KEY = 'sb_publishable_CNo_dLrIRcK5iwrBT_-MUA_vmw3L7v_';
   const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
+  // ---- Catalog version bump (storefront cache invalidate) ----
+  // Admin jab bhi products / categories / brands / product_brands / site_content /
+  // bike_models me insert-update-delete karta hai, ye ek chhota version number badha
+  // deta hai. Storefront isi number se jaanta hai ki naya catalog download karna hai.
+  // 50 product bulk upload par bhi sirf ek hi bump hota hai (2 sec debounce).
+  // Order ke time stock ghatne (decrement_stock) par bump NAHI hota.
+  const CATALOG_TABLES = ['products','categories','brands','product_brands','site_content','bike_models'];
+  let _catalogBumpT = null;
+  function bumpCatalogVersion(){
+    clearTimeout(_catalogBumpT);
+    _catalogBumpT = setTimeout(() => {
+      sb.from('catalog_meta').upsert({ id: 1, version: Date.now() }).then(() => {}, () => {});
+    }, 2000);
+  }
+  (function(){
+    const _from = sb.from.bind(sb);
+    sb.from = function(table){
+      const qb = _from(table);
+      if(CATALOG_TABLES.indexOf(table) === -1) return qb;
+      ['insert','update','delete','upsert'].forEach(function(m){
+        const orig = qb[m].bind(qb);
+        qb[m] = function(){
+          const fb = orig.apply(null, arguments);
+          const origThen = fb.then.bind(fb);
+          fb.then = function(res, rej){
+            return origThen(function(r){
+              if(r && !r.error) bumpCatalogVersion();
+              return res ? res(r) : r;
+            }, rej);
+          };
+          return fb;
+        };
+      });
+      return qb;
+    };
+  })();
+
   // Fallback/reference data — used only if Supabase has no rows yet (e.g. fresh project)
   const defaultProducts = [
     {id:1,name:"Steelbird SBA-1 Full Face Helmet",cat:"Helmets",brand:"Steelbird",price:1899,mrp:2499,rating:"4.5",sale:true,
