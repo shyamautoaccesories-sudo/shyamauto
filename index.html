@@ -2884,8 +2884,11 @@
       sb.from('reviews').select('*').eq('status', 'Published').order('created_at', { ascending: false }),
       sb.from('delivery_zones').select('*').eq('active', true).order('prefix')
     ]);
-    allReviews = Array.isArray(reviewRes && reviewRes.data) ? reviewRes.data : [];
-    deliveryZones = Array.isArray(zoneRes && zoneRes.data) ? zoneRes.data : [];
+    const _reviewsData = Array.isArray(reviewRes && reviewRes.data) ? reviewRes.data : [];
+    const _zonesData = Array.isArray(zoneRes && zoneRes.data) ? zoneRes.data : [];
+    allReviews = _reviewsData;
+    deliveryZones = _zonesData;
+    const _loadOk = !prodRes.error && !catRes.error && !brandRes.error && !siteRes.error && !modelRes.error && !gearBrandRes.error;
     const rows = prodRes.data && prodRes.data.length ? prodRes.data : defaultProducts;
     const mappedProducts = rows.map(p => ({
       id: p.id, name: p.name, cat: p.cat, brand: p.brand || null, price: Number(p.price), mrp: p.mrp != null ? Number(p.mrp) : null,
@@ -2941,7 +2944,10 @@
       deal: Object.assign({}, defaultDeal, siteRow.deal),
       logoUrl: siteRow.logo_url || null,
       faviconUrl: siteRow.favicon_url || null,
-      certificates: Array.isArray(siteRow.home_certificates) ? siteRow.home_certificates : []
+      certificates: Array.isArray(siteRow.home_certificates) ? siteRow.home_certificates : [],
+      _reviews: _reviewsData,
+      _zones: _zonesData,
+      _ok: _loadOk
     };
   }
 
@@ -3150,14 +3156,70 @@
     renderCart();
   }
 
-  // ---- Realtime: reload + re-render whenever admin changes data ----
+  // ---------------------------------------------------------------------
+  // Catalog cache (bandwidth saver)
+  // ---------------------------------------------------------------------
+  // Pehli baar visitor poora catalog download karta hai aur wo uske browser
+  // ke localStorage me save ho jata hai. Uske baad har visit par site seedhe
+  // cache se khulti hai (0 catalog download). Sirf ek chhota "version" number
+  // (~100 bytes) check hota hai — admin jab koi product/category/brand/banner
+  // update karta hai tab admin panel ye version badha deta hai, aur tabhi
+  // visitor ko naya catalog ek baar download hota hai aur phir wapas cache.
+  // ---------------------------------------------------------------------
+  const CATALOG_CACHE_KEY = 'sa_catalog_cache_v1';
+  const CATALOG_MAX_AGE_MS = 12 * 60 * 60 * 1000;      // safety net: 12 ghante baad ek baar zabardasti refresh
+  const CATALOG_NOMETA_MAX_AGE_MS = 30 * 60 * 1000;    // catalog_meta table na ho to 30 min
+  let catalogVersion = null;       // abhi jo version screen par chal raha hai
+  let catalogMetaAvailable = true; // false => catalog_meta table abhi bani nahi
+
+  function readCatalogCache(){
+    try{
+      const raw = localStorage.getItem(CATALOG_CACHE_KEY);
+      if(!raw) return null;
+      const c = JSON.parse(raw);
+      if(!c || !c.data || !Array.isArray(c.data.products)) return null;
+      return c;
+    }catch(e){ return null; }
+  }
+  function writeCatalogCache(data, version){
+    try{
+      localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ v: version, t: Date.now(), data: data }));
+    }catch(e){
+      // quota full / private mode — cache nahi bana to bhi site chalegi, bas agli baar download hoga
+      try{ localStorage.removeItem(CATALOG_CACHE_KEY); }catch(e2){}
+    }
+  }
+  function applyCatalogData(data){
+    site = data;
+    allReviews = Array.isArray(data._reviews) ? data._reviews : [];
+    deliveryZones = Array.isArray(data._zones) ? data._zones : [];
+  }
+  // Sirf ek chhoti row — poora catalog nahi
+  async function fetchCatalogVersion(){
+    try{
+      const { data, error } = await sb.from('catalog_meta').select('version').eq('id', 1).maybeSingle();
+      if(error || !data){ catalogMetaAvailable = false; return null; }
+      catalogMetaAvailable = true;
+      return String(data.version);
+    }catch(e){ catalogMetaAvailable = false; return null; }
+  }
+  async function downloadCatalog(knownVersion){
+    const data = await loadSiteContent();
+    const ver = knownVersion != null ? knownVersion : await fetchCatalogVersion();
+    if(data._ok){
+      writeCatalogCache(data, ver);
+      catalogVersion = ver;
+    }
+    return data;
+  }
+
+  // ---- Realtime: sirf chhoti catalog_meta row sunte hain (pehle 6 tables sunte the) ----
   sb.channel('storefront-sync')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, refreshSite)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, refreshSite)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'brands' }, refreshSite)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'product_brands' }, refreshSite)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'site_content' }, refreshSite)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'bike_models' }, refreshSite)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'catalog_meta' }, (payload) => {
+      const v = payload && payload.new && payload.new.version != null ? String(payload.new.version) : null;
+      if(v !== null && v === catalogVersion) return; // koi naya change nahi
+      refreshSite();
+    })
     .subscribe();
 
   // Admin bulk upload (50 products) par har visitor ka phone poora catalog dobara na khinche:
@@ -3165,7 +3227,9 @@
   let _refreshT = null, _refreshDirty = false;
   async function _doRefreshSite(){
     _refreshDirty = false;
-    site = await loadSiteContent();
+    const ver = await fetchCatalogVersion();
+    if(ver !== null && ver === catalogVersion) return; // pehle se latest hai — download nahi
+    site = await downloadCatalog(ver);
     renderStorefront();
   }
   function refreshSite(){
@@ -3174,8 +3238,14 @@
     if(document.hidden) return;
     _refreshT = setTimeout(_doRefreshSite, 20000);
   }
-  document.addEventListener('visibilitychange', () => {
-    if(!document.hidden && _refreshDirty){ clearTimeout(_refreshT); _refreshT = setTimeout(_doRefreshSite, 1000); }
+  document.addEventListener('visibilitychange', async () => {
+    if(document.hidden) return;
+    if(_refreshDirty){ clearTimeout(_refreshT); _refreshT = setTimeout(_doRefreshSite, 1000); return; }
+    // Tab wapas khula (mobile par realtime socket so jata hai) — sirf version check, ~100 bytes
+    if(catalogMetaAvailable){
+      const ver = await fetchCatalogVersion();
+      if(ver !== null && catalogVersion !== null && ver !== catalogVersion){ refreshSite(); }
+    }
   });
 
   function cardHtml(p){
@@ -7655,8 +7725,29 @@
 
   // ---- Kick everything off ----
   (async () => {
-    site = await loadSiteContent();
-    renderStorefront();
+    const cached = readCatalogCache();
+    if(cached){
+      // 1) Turant cache se site dikha do — koi catalog download nahi
+      applyCatalogData(cached.data);
+      catalogVersion = cached.v != null ? String(cached.v) : null;
+      renderStorefront();
+      // 2) Background me sirf version check (~100 bytes)
+      (async () => {
+        const ver = await fetchCatalogVersion();
+        const age = Date.now() - (cached.t || 0);
+        let stale;
+        if(ver !== null) stale = (ver !== catalogVersion) || age > CATALOG_MAX_AGE_MS;
+        else stale = age > CATALOG_NOMETA_MAX_AGE_MS; // catalog_meta table nahi bani
+        if(stale){
+          const fresh = await downloadCatalog(ver);
+          if(fresh._ok){ site = fresh; renderStorefront(); }
+        }
+      })();
+    } else {
+      // Pehli baar: poora download, phir cache me save
+      site = await downloadCatalog(null);
+      renderStorefront();
+    }
     trackPageView();
 
     // Deep links from the header on other pages (About Us, Policies, etc.) —
