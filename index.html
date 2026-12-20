@@ -2872,25 +2872,9 @@
     linkType:"none", category:null, productId:null
   };
 
-  // ---- Load site content from Supabase (falls back to defaults if a table is empty) ----
-  async function loadSiteContent(){
-    const [prodRes, catRes, brandRes, siteRes, modelRes, gearBrandRes, reviewRes, zoneRes] = await Promise.all([
-      sb.from('products').select('*').order('id'),
-      sb.from('categories').select('*').order('id'),
-      sb.from('brands').select('*').order('id'),
-      sb.from('site_content').select('*').eq('id', 1).maybeSingle(),
-      sb.from('bike_models').select('*').order('id'),
-      sb.from('product_brands').select('*').order('id'),
-      sb.from('reviews').select('*').eq('status', 'Published').order('created_at', { ascending: false }),
-      sb.from('delivery_zones').select('*').eq('active', true).order('prefix')
-    ]);
-    const _reviewsData = Array.isArray(reviewRes && reviewRes.data) ? reviewRes.data : [];
-    const _zonesData = Array.isArray(zoneRes && zoneRes.data) ? zoneRes.data : [];
-    allReviews = _reviewsData;
-    deliveryZones = _zonesData;
-    const _loadOk = !prodRes.error && !catRes.error && !brandRes.error && !siteRes.error && !modelRes.error && !gearBrandRes.error;
-    const rows = prodRes.data && prodRes.data.length ? prodRes.data : defaultProducts;
-    const mappedProducts = rows.map(p => ({
+  // Ek products row -> storefront ka product object
+  function mapProductRow(p){
+    return {
       id: p.id, name: p.name, cat: p.cat, brand: p.brand || null, price: Number(p.price), mrp: p.mrp != null ? Number(p.mrp) : null,
       rating: (p.rating_count != null && Number(p.rating_count) > 0)
         ? Number(p.rating_avg).toFixed(1)
@@ -2908,7 +2892,23 @@
       cod_charge: p.cod_charge != null ? Number(p.cod_charge) : 0,
       cod_advance_type: p.cod_advance_type || null,
       cod_advance_value: p.cod_advance_value != null ? Number(p.cod_advance_value) : null
-    }));
+    };
+  }
+
+  // ---- Load SHELL content (categories, brands, banners...) — products alag se lazy load hote hain ----
+  async function loadSiteContent(){
+    // SHELL only: products aur reviews yahan load NAHI hote — wo section khulne par alag se aate hain.
+    const [catRes, brandRes, siteRes, modelRes, gearBrandRes, zoneRes] = await Promise.all([
+      sb.from('categories').select('*').order('id'),
+      sb.from('brands').select('*').order('id'),
+      sb.from('site_content').select('*').eq('id', 1).maybeSingle(),
+      sb.from('bike_models').select('*').order('id'),
+      sb.from('product_brands').select('*').order('id'),
+      sb.from('delivery_zones').select('*').eq('active', true).order('prefix')
+    ]);
+    const _zonesData = Array.isArray(zoneRes && zoneRes.data) ? zoneRes.data : [];
+    deliveryZones = _zonesData;
+    const _loadOk = !catRes.error && !brandRes.error && !siteRes.error && !modelRes.error && !gearBrandRes.error;
     const siteRow = siteRes.data || {};
 
     // ---- Hero banners: supports up to 3 auto-scroll slides. Falls back to the
@@ -2931,7 +2931,7 @@
     }
 
     return {
-      products: mappedProducts,
+      products: [],
       categories: (catRes.data && catRes.data.length ? catRes.data : defaultCategories),
       brands: (brandRes.data && brandRes.data.length ? brandRes.data : defaultBrands),
       productBrands: (gearBrandRes.data && gearBrandRes.data.length ? gearBrandRes.data : defaultProductBrands),
@@ -2945,7 +2945,6 @@
       logoUrl: siteRow.logo_url || null,
       faviconUrl: siteRow.favicon_url || null,
       certificates: Array.isArray(siteRow.home_certificates) ? siteRow.home_certificates : [],
-      _reviews: _reviewsData,
       _zones: _zonesData,
       _ok: _loadOk
     };
@@ -3071,32 +3070,8 @@
   function renderStorefront(){
     applyBranding();
     renderTrustMarquee();
-    products = site.products;
-    // Homepage sections ab admin panel ke "Show in Homepage Sections" ticks se
-    // bante hain — pehle ye position se the (pehle 5 / agle 5), isliye jo bhi
-    // product add hota tha woh apne aap Bestsellers/New Arrivals me chala jata tha.
-    function homeFlag(p, key){ return !!(p && p[key]); }
-    function bySortOrder(a, b){
-      const ao = a.sort_order != null ? Number(a.sort_order) : null;
-      const bo = b.sort_order != null ? Number(b.sort_order) : null;
-      if(ao != null && bo != null && ao !== bo) return ao - bo;
-      if(ao != null && bo == null) return -1;
-      if(ao == null && bo != null) return 1;
-      return 0;
-    }
-
-    bestsellers = products.filter(p => homeFlag(p, 'home_bestseller')).sort(bySortOrder);
-    newArrivals = products.filter(p => homeFlag(p, 'home_new_arrival')).sort(bySortOrder);
-
-    // Helmet Collection: tick lagaya ho YA category Helmets ho.
-    // (Jo products sirf category se aate hain unhe bhi dikhna chahiye — warna
-    //  purane helmets gayab ho jayenge jinke paas naya flag nahi hai.)
-    helmets = products
-      .filter(p => homeFlag(p, 'home_helmet') || p.cat === "Helmets")
-      .sort(bySortOrder);
-
-    saleProducts = products.filter(p => p.sale);
-    categories = [...new Set(products.map(p => p.cat))];
+    // Products ab lazy load hote hain (neeche renderHomeProductSections). Chips ke liye categories shell se.
+    categories = (site.categories || []).map(c => c.label);
 
     // ---- Hero banner (auto-scroll carousel, up to 3 slides) ----
     renderHeroCarousel();
@@ -3133,18 +3108,12 @@
         ).join('')
       : '<p class="empty-hint-inline">No brands added yet.</p>';
 
-    document.getElementById('bestsellerGrid').innerHTML = bestsellers.map(cardHtml).join('');
-    document.getElementById('newArrivalGrid').innerHTML = newArrivals.map(cardHtml).join('');
-    document.getElementById('helmetGrid').innerHTML = helmets.length
-      ? helmets.map(cardHtml).join('')
-      : '<p class="empty-hint-inline">Koi helmet product add nahi hua. Admin → Products me "Helmet Collection" tick karein.</p>';
-    document.getElementById('saleGrid').innerHTML = saleProducts.map(cardHtml).join('');
-    document.getElementById('saleSection').style.display = saleProducts.length ? 'block' : 'none';
+    renderHomeProductSections();
 
     // Keep in-page product listing (if currently open) in sync too
     if(productsView && productsView.style.display !== 'none'){
       renderChips();
-      renderProductGrid();
+      loadActiveListing();
     }
     if(bikeModelsView && bikeModelsView.style.display !== 'none' && activeBrandForModels){
       // Re-render only — this is a data refresh, not a navigation, so don't
@@ -3153,31 +3122,32 @@
       showBikeModels(activeBrandForModels);
       suppressViewHistory = false;
     }
-    renderCart();
+    primeCart();
   }
 
-  // ---------------------------------------------------------------------
-  // Catalog cache (bandwidth saver)
-  // ---------------------------------------------------------------------
-  // Pehli baar visitor poora catalog download karta hai aur wo uske browser
-  // ke localStorage me save ho jata hai. Uske baad har visit par site seedhe
-  // cache se khulti hai (0 catalog download). Sirf ek chhota "version" number
-  // (~100 bytes) check hota hai — admin jab koi product/category/brand/banner
-  // update karta hai tab admin panel ye version badha deta hai, aur tabhi
-  // visitor ko naya catalog ek baar download hota hai aur phir wapas cache.
-  // ---------------------------------------------------------------------
-  const CATALOG_CACHE_KEY = 'sa_catalog_cache_v1';
-  const CATALOG_MAX_AGE_MS = 12 * 60 * 60 * 1000;      // safety net: 12 ghante baad ek baar zabardasti refresh
+  // =====================================================================
+  // BANDWIDTH SAVER — 2 layer cache (sab localStorage me)
+  //  1) SHELL cache  : categories, brands, banners, logo, zones (chhota)
+  //  2) PRODUCT STORE: har section ke products alag-alag, sirf tab download
+  //                    jab visitor wo section kholta hai. Ek baar aane ke baad
+  //                    wapas network nahi — jab tak admin kuch update na kare.
+  // Admin update => catalog_meta.version badhta hai => cache saaf => agli
+  // baar jo section khulega wahi dobara download hoga (phir cache me).
+  // =====================================================================
+  const CATALOG_CACHE_KEY = 'sa_catalog_cache_v2';
+  const PSTORE_KEY = 'sa_pstore_v1';
+  const CATALOG_MAX_AGE_MS = 12 * 60 * 60 * 1000;      // safety net: 12 ghante
   const CATALOG_NOMETA_MAX_AGE_MS = 30 * 60 * 1000;    // catalog_meta table na ho to 30 min
-  let catalogVersion = null;       // abhi jo version screen par chal raha hai
-  let catalogMetaAvailable = true; // false => catalog_meta table abhi bani nahi
+  let catalogVersion = null;
+  let catalogMetaAvailable = true;
 
+  // ---------- SHELL cache ----------
   function readCatalogCache(){
     try{
       const raw = localStorage.getItem(CATALOG_CACHE_KEY);
       if(!raw) return null;
       const c = JSON.parse(raw);
-      if(!c || !c.data || !Array.isArray(c.data.products)) return null;
+      if(!c || !c.data || !Array.isArray(c.data.categories)) return null;
       return c;
     }catch(e){ return null; }
   }
@@ -3185,16 +3155,13 @@
     try{
       localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ v: version, t: Date.now(), data: data }));
     }catch(e){
-      // quota full / private mode — cache nahi bana to bhi site chalegi, bas agli baar download hoga
       try{ localStorage.removeItem(CATALOG_CACHE_KEY); }catch(e2){}
     }
   }
   function applyCatalogData(data){
     site = data;
-    allReviews = Array.isArray(data._reviews) ? data._reviews : [];
     deliveryZones = Array.isArray(data._zones) ? data._zones : [];
   }
-  // Sirf ek chhoti row — poora catalog nahi
   async function fetchCatalogVersion(){
     try{
       const { data, error } = await sb.from('catalog_meta').select('version').eq('id', 1).maybeSingle();
@@ -3213,24 +3180,217 @@
     return data;
   }
 
-  // ---- Realtime: sirf chhoti catalog_meta row sunte hain (pehle 6 tables sunte the) ----
+  // ---------- PRODUCT STORE ----------
+  // items: id -> product object | lists: "cat:Helmets" -> { ids:[...], t: time }
+  let pstore = { ver: null, t: Date.now(), items: {}, lists: {} };
+  let _cartPrimed = false;
+  let _persistT = null;
+
+  function listTtl(){ return catalogMetaAvailable ? CATALOG_MAX_AGE_MS : CATALOG_NOMETA_MAX_AGE_MS; }
+  function syncProductsArray(){ products = Object.keys(pstore.items).map(k => pstore.items[k]); }
+  function persistProductStore(){
+    clearTimeout(_persistT);
+    _persistT = setTimeout(() => {
+      try{
+        localStorage.setItem(PSTORE_KEY, JSON.stringify({ ver: pstore.ver, t: pstore.t, items: pstore.items, lists: pstore.lists }));
+      }catch(e){ try{ localStorage.removeItem(PSTORE_KEY); }catch(e2){} }
+    }, 400);
+  }
+  function loadProductStore(){
+    try{
+      const raw = localStorage.getItem(PSTORE_KEY);
+      if(!raw) return;
+      const c = JSON.parse(raw);
+      if(c && c.items && c.lists && (Date.now() - (c.t || 0)) < listTtl()){
+        pstore = { ver: c.ver != null ? String(c.ver) : null, t: c.t, items: c.items, lists: c.lists };
+        syncProductsArray();
+      }
+    }catch(e){}
+  }
+  function resetProductStore(ver){
+    pstore = { ver: ver != null ? ver : catalogVersion, t: Date.now(), items: {}, lists: {} };
+    syncProductsArray();
+    persistProductStore();
+  }
+  function mergeProducts(rows){
+    rows.forEach(r => { const p = mapProductRow(r); pstore.items[p.id] = p; });
+    syncProductsArray();
+  }
+  function findProduct(id){ return pstore.items[Number(id)] || null; }
+
+  // strict=true: sirf isi list ki entry maane (home sections ke liye). Warna poora "all" cache bhi chalega.
+  function listCached(key, strict){
+    const e = pstore.lists[key] || (strict ? null : pstore.lists['all']);
+    if(!e || (Date.now() - e.t) > listTtl()) return false;
+    return true;
+  }
+  // `applies`: ek query-filter function ya unki list (pehla fail ho to agla try hota hai)
+  async function loadProductList(key, applies, strict){
+    if(listCached(key, strict)) return true;
+    const fns = Array.isArray(applies) ? applies : [applies];
+    let rows = null;
+    for(let i = 0; i < fns.length; i++){
+      const q = fns[i](sb.from('products').select('*')).order('id');
+      const { data, error } = await q;
+      if(!error && Array.isArray(data)){ rows = data; break; }
+    }
+    if(!rows) return false;
+    mergeProducts(rows);
+    pstore.lists[key] = { ids: rows.map(r => r.id), t: Date.now() };
+    persistProductStore();
+    return true;
+  }
+  async function ensureProductsByIds(ids){
+    ids = Array.from(new Set((ids || []).map(Number).filter(n => Number.isFinite(n))));
+    const missing = ids.filter(id => !pstore.items[id]);
+    if(!missing.length) return true;
+    const { data, error } = await sb.from('products').select('*').in('id', missing);
+    if(error || !Array.isArray(data)) return false;
+    mergeProducts(data);
+    persistProductStore();
+    return true;
+  }
+  function bySortOrder(a, b){
+    const ao = a.sort_order != null ? Number(a.sort_order) : null;
+    const bo = b.sort_order != null ? Number(b.sort_order) : null;
+    if(ao != null && bo != null && ao !== bo) return ao - bo;
+    if(ao != null && bo == null) return -1;
+    if(ao == null && bo != null) return 1;
+    return 0;
+  }
+  function productsFromList(key){
+    const e = pstore.lists[key];
+    if(!e) return [];
+    return e.ids.map(id => pstore.items[id]).filter(Boolean);
+  }
+
+  // ---------- Home page sections (lazy: scroll karne par hi load) ----------
+  const HOME_SECTIONS = [
+    { key:'sec:sale',        grid:'saleGrid',       eager:true, apply: q => q.eq('sale', true) },
+    { key:'sec:bestsellers', grid:'bestsellerGrid', apply: q => q.eq('home_bestseller', true) },
+    { key:'sec:new',         grid:'newArrivalGrid', apply: q => q.eq('home_new_arrival', true) },
+    { key:'sec:helmets',     grid:'helmetGrid',     apply: q => q.or('home_helmet.eq.true,cat.eq.Helmets') }
+  ];
+  let _homeObserver = null;
+
+  function paintHomeSection(def){
+    const grid = document.getElementById(def.grid);
+    if(!grid) return;
+    const list = productsFromList(def.key);
+    if(def.key !== 'sec:sale') list.sort(bySortOrder);
+    if(def.key === 'sec:sale'){
+      const sec = document.getElementById('saleSection');
+      if(sec) sec.style.display = list.length ? 'block' : 'none';
+    }
+    if(def.key === 'sec:helmets' && !list.length){
+      grid.innerHTML = '<p class="empty-hint-inline">Koi helmet product add nahi hua. Admin → Products me "Helmet Collection" tick karein.</p>';
+      return;
+    }
+    grid.innerHTML = list.map(cardHtml).join('');
+  }
+  async function loadHomeSection(def){
+    if(!listCached(def.key, true)){
+      const grid = document.getElementById(def.grid);
+      if(grid && !grid.innerHTML.trim() && def.key !== 'sec:sale') grid.innerHTML = '<p class="empty-hint-inline">Loading…</p>';
+      const ok = await loadProductList(def.key, def.apply, true);
+      if(!ok){
+        if(grid && grid.innerHTML.indexOf('Loading') !== -1) grid.innerHTML = '<p class="empty-hint-inline">Could not load. Please refresh.</p>';
+        return;
+      }
+    }
+    paintHomeSection(def);
+  }
+  function renderHomeProductSections(){
+    if(_homeObserver){ try{ _homeObserver.disconnect(); }catch(e){} _homeObserver = null; }
+    const pending = [];
+    HOME_SECTIONS.forEach(def => {
+      if(listCached(def.key, true)){ paintHomeSection(def); return; }   // cache se turant — 0 bandwidth
+      if(def.eager || !('IntersectionObserver' in window)){ loadHomeSection(def); return; }
+      pending.push(def);
+    });
+    if(!pending.length) return;
+    _homeObserver = new IntersectionObserver((entries) => {
+      entries.forEach(en => {
+        if(!en.isIntersecting) return;
+        const def = pending.find(d => d.grid === en.target.id);
+        if(!def) return;
+        _homeObserver.unobserve(en.target);
+        loadHomeSection(def);
+      });
+    }, { rootMargin: '500px 0px' });
+    pending.forEach(def => {
+      const el = document.getElementById(def.grid);
+      if(!el) return;
+      if(!el.innerHTML.trim()) el.innerHTML = '<p class="empty-hint-inline">Loading…</p>';
+      _homeObserver.observe(el);
+    });
+  }
+
+  // ---------- Listing page (category / brand / model / section / all) ----------
+  let _listingSeq = 0;
+  function activeListingDef(){
+    if(activeModel){
+      const id = activeModel;
+      return { key:'model:' + id, apply: [
+        q => q.contains('bike_model_ids', [id]),
+        q => q.filter('bike_model_ids', 'cs', JSON.stringify([id]))
+      ]};
+    }
+    if(activeGearBrand){ const b = activeGearBrand; return { key:'brand:' + b, apply: q => q.eq('brand', b) }; }
+    if(activeSection === 'bestsellers') return HOME_SECTIONS[1];
+    if(activeSection === 'new') return HOME_SECTIONS[2];
+    if(activeSection === 'sale') return HOME_SECTIONS[0];
+    if(activeCat !== 'All'){ const c = activeCat; return { key:'cat:' + c, apply: q => q.eq('cat', c) }; }
+    return { key:'all', apply: q => q };
+  }
+  function loadActiveListing(){
+    const def = activeListingDef();
+    const seq = ++_listingSeq;
+    if(listCached(def.key)){ renderProductGrid(); return; }
+    const grid = document.getElementById('productGrid');
+    if(grid) grid.innerHTML = '<p class="empty-state">Loading…</p>';
+    document.getElementById('resultCount').textContent = '';
+    loadProductList(def.key, def.apply).then(ok => {
+      if(seq !== _listingSeq) return;
+      if(!ok){ if(grid) grid.innerHTML = '<p class="empty-state">Could not load products. Please try again.</p>'; return; }
+      renderProductGrid();
+    });
+  }
+
+  // ---------- Cart: sirf cart ke products fetch ----------
+  function cartProductIds(){
+    try{ return Object.keys(cart).map(k => Number(cart[k].id)).filter(n => Number.isFinite(n)); }catch(e){ return []; }
+  }
+  function primeCart(){
+    const need = cartProductIds().filter(id => !pstore.items[id]);
+    if(!need.length){ _cartPrimed = true; renderCart(); return; }
+    renderCart();
+    ensureProductsByIds(need).then(ok => {
+      if(ok){ _cartPrimed = true; }
+      renderCart();
+    });
+  }
+
+  // ---- Realtime: sirf chhoti catalog_meta row sunte hain ----
   sb.channel('storefront-sync')
     .on('postgres_changes', { event: '*', schema: 'public', table: 'catalog_meta' }, (payload) => {
       const v = payload && payload.new && payload.new.version != null ? String(payload.new.version) : null;
-      if(v !== null && v === catalogVersion) return; // koi naya change nahi
+      if(v !== null && v === catalogVersion) return;
       refreshSite();
     })
     .subscribe();
 
-  // Admin bulk upload (50 products) par har visitor ka phone poora catalog dobara na khinche:
-  // 20 sec batch karke ek hi baar reload; tab hidden ho to wapas aane par.
+  // Admin bulk upload par har visitor ka phone ek hi baar refresh kare: 20 sec batch
   let _refreshT = null, _refreshDirty = false;
   async function _doRefreshSite(){
     _refreshDirty = false;
     const ver = await fetchCatalogVersion();
-    if(ver !== null && ver === catalogVersion) return; // pehle se latest hai — download nahi
+    if(ver !== null && ver === catalogVersion) return;
+    resetProductStore(ver);
     site = await downloadCatalog(ver);
-    renderStorefront();
+    pstore.ver = catalogVersion;
+    _cartPrimed = false;
+    renderStorefront();   // sirf jo sections screen par hain wahi dobara aate hain
   }
   function refreshSite(){
     _refreshDirty = true;
@@ -3241,7 +3401,6 @@
   document.addEventListener('visibilitychange', async () => {
     if(document.hidden) return;
     if(_refreshDirty){ clearTimeout(_refreshT); _refreshT = setTimeout(_doRefreshSite, 1000); return; }
-    // Tab wapas khula (mobile par realtime socket so jata hai) — sirf version check, ~100 bytes
     if(catalogMetaAvailable){
       const ver = await fetchCatalogVersion();
       if(ver !== null && catalogVersion !== null && ver !== catalogVersion){ refreshSite(); }
@@ -3382,18 +3541,51 @@
       return;
     }
 
-    const results = products.filter(p => {
-      const haystack = [p.name, p.cat, p.brand || ''].join(' ').toLowerCase();
-      return haystack.includes(q);
-    });
-
+    clearTimeout(_searchT);
+    if(q.length < 2){
+      grid.innerHTML = '';
+      hint.style.display = 'block';
+      hint.textContent = 'Type at least 2 letters to search.';
+      return;
+    }
+    // Agar poora catalog pehle se cache me hai to wahin se (0 bandwidth)
+    if(listCached('all')){ paintSearchResults(localSearch(q), value); return; }
+    if(_searchMem[q]){ paintSearchResults(_searchMem[q].map(findProduct).filter(Boolean), value); return; }
+    grid.innerHTML = '';
+    hint.style.display = 'block';
+    hint.textContent = 'Searching…';
+    const seq = ++_searchSeq;
+    _searchT = setTimeout(async () => {
+      const safe = q.replace(/[,()*%\\"]/g, ' ').trim();
+      const pat = '%' + safe + '%';
+      const { data, error } = await sb.from('products').select('*')
+        .or('name.ilike.' + pat + ',cat.ilike.' + pat + ',brand.ilike.' + pat).order('id').limit(40);
+      if(seq !== _searchSeq) return;
+      if(error || !Array.isArray(data)){
+        hint.style.display = 'block';
+        hint.textContent = 'Search failed. Please try again.';
+        return;
+      }
+      mergeProducts(data);
+      persistProductStore();
+      _searchMem[q] = data.map(r => r.id);
+      paintSearchResults(data.map(r => findProduct(r.id)).filter(Boolean), value);
+    }, 350);
+  }
+  const _searchMem = {};
+  let _searchT = null, _searchSeq = 0;
+  function localSearch(q){
+    return products.filter(p => [p.name, p.cat, p.brand || ''].join(' ').toLowerCase().includes(q));
+  }
+  function paintSearchResults(results, value){
+    const grid = document.getElementById('searchResultsGrid');
+    const hint = document.getElementById('searchHint');
     if(results.length === 0){
       grid.innerHTML = '';
       hint.style.display = 'block';
-      hint.textContent = `No products found for "${value.trim()}".`;
+      hint.textContent = `No products found for "${String(value).trim()}".`;
       return;
     }
-
     hint.style.display = 'none';
     grid.innerHTML = results.map(cardHtml).join('');
   }
@@ -3431,7 +3623,7 @@
       activeSection === 'sale' ? 'On Sale' :
       activeCat !== 'All' ? activeCat : 'All Products';
     renderChips();
-    renderProductGrid();
+    loadActiveListing();
     if(!suppressViewHistory) history.pushState({ view: 'products', mode, value }, '');
   }
   function scrollCarousel(id, dir){
@@ -3495,7 +3687,7 @@
         const model = activeModel ? site.bikeModels.find(m => m.id === activeModel) : null;
         document.getElementById('pageTitle').textContent = model ? model.name : (activeCat === 'All' ? 'All Products' : activeCat);
         renderChips();
-        renderProductGrid();
+        loadActiveListing();
       });
     });
   }
@@ -3802,11 +3994,17 @@
   wishlistOverlay.addEventListener('click', closeWishlistFn);
 
   function renderWishlistGrid(){
-    const list = products.filter(p => isWished(p.id));
     const grid = document.getElementById('wishlistGrid');
-    grid.innerHTML = list.length
-      ? list.map(cardHtml).join('')
-      : '<p class="empty-state">No items in your wishlist yet.</p>';
+    const ids = Array.from(wishlist).map(Number);
+    const paint = (loading) => {
+      const list = ids.map(findProduct).filter(Boolean);
+      grid.innerHTML = list.length
+        ? list.map(cardHtml).join('')
+        : (loading ? '<p class="empty-state">Loading…</p>' : '<p class="empty-state">No items in your wishlist yet.</p>');
+    };
+    const missing = ids.filter(id => !findProduct(id));
+    paint(missing.length > 0);
+    if(missing.length) ensureProductsByIds(missing).then(() => paint(false));
   }
 
   // ---- Cart state ----
@@ -4187,7 +4385,6 @@
     saveCartToStorage();
     renderCart();
   }
-  function findProduct(id){ return products.find(p => p.id === Number(id)); }
 
   // -----------------------------------------------------------------------
   // Live inventory guard — the `products` array is only fetched once on
@@ -4413,9 +4610,11 @@
     // such an entry silently skips rendering below (its row comes back as
     // '') but its qty still counts toward the cart badge, so the badge
     // shows a count with an empty panel behind it.
-    Object.keys(cart).forEach(key => {
-      if(!cartLineInfo(key)) delete cart[key];
-    });
+    if(_cartPrimed){
+      Object.keys(cart).forEach(key => {
+        if(!cartLineInfo(key)) delete cart[key];
+      });
+    }
     saveCartToStorage();
 
     const keys = Object.keys(cart);
@@ -4546,6 +4745,29 @@
   let rvfProductId = null, rvfOrderId = null, rvfRating = 0, rvfEditingId = null;
   let rvfImageUrls = [];
   let rvExpanded = {};
+
+  // Reviews ab sirf us product ke (jo kholte ho) aur user ke apne reviews load hote hain
+  var _rvLoadedAt = {};
+  var _myRvLoaded = false;
+  async function loadReviewsForProduct(pid, force){
+    var k = String(pid);
+    if(!force && _rvLoadedAt[k] && (Date.now() - _rvLoadedAt[k]) < 10 * 60 * 1000) return false;
+    var rv = await sb.from('reviews').select('*').eq('product_id', pid).eq('status', 'Published').order('created_at', { ascending: false });
+    if(rv.error || !Array.isArray(rv.data)) return false;
+    _rvLoadedAt[k] = Date.now();
+    allReviews = allReviews.filter(function(r){ return String(r.product_id) !== k; }).concat(rv.data);
+    return true;
+  }
+  async function loadMyReviews(force){
+    if(typeof currentUser === 'undefined' || !currentUser || !currentUser.id) return;
+    if(_myRvLoaded && !force) return;
+    var rv = await sb.from('reviews').select('*').eq('user_id', currentUser.id).eq('status', 'Published');
+    if(rv.error || !Array.isArray(rv.data)) return;
+    _myRvLoaded = true;
+    var have = {};
+    allReviews.forEach(function(r){ have[r.id] = true; });
+    rv.data.forEach(function(r){ if(!have[r.id]) allReviews.push(r); });
+  }
 
   function reviewsFor(pid){
     return allReviews.filter(function(r){ return String(r.product_id) === String(pid); });
@@ -4991,16 +5213,19 @@
   }
 
   async function refreshReviews(){
-    var rv = await sb.from('reviews').select('*').eq('status', 'Published').order('created_at', { ascending: false });
-    allReviews = Array.isArray(rv.data) ? rv.data : [];
-    var pr = await sb.from('products').select('id,rating,rating_avg,rating_count');
-    if(Array.isArray(pr.data)){
-      pr.data.forEach(function(row){
-        var p = findProduct(row.id);
-        if(!p) return;
-        p.rating_count = Number(row.rating_count) || 0;
-        p.rating = p.rating_count > 0 ? Number(row.rating_avg).toFixed(1) : null;
-      });
+    var pid = rvfProductId || pdpCurrentId;
+    if(pid) await loadReviewsForProduct(pid, true);
+    await loadMyReviews(true);
+    if(pid){
+      var pr = await sb.from('products').select('id,rating,rating_avg,rating_count').eq('id', pid);
+      if(Array.isArray(pr.data)){
+        pr.data.forEach(function(row){
+          var p = findProduct(row.id);
+          if(!p) return;
+          p.rating_count = Number(row.rating_count) || 0;
+          p.rating = p.rating_count > 0 ? Number(row.rating_avg).toFixed(1) : null;
+        });
+      }
     }
   }
 
@@ -5015,9 +5240,13 @@
 
   const pdpOverlay = document.getElementById('pdpOverlay');
 
-  function openProduct(id){
+  function openProduct(id, _retried){
     const p = findProduct(id);
-    if(!p) return;
+    if(!p){
+      if(_retried){ showToast('That product is no longer available'); return; }
+      ensureProductsByIds([Number(id)]).then(() => openProduct(id, true));
+      return;
+    }
     pdpCurrentId = id;
     pdpQty = 1;
     pdpImages = Array.isArray(p.images) ? p.images : [];
@@ -5039,6 +5268,7 @@
     ).join('');
     renderPdpVariants(p);
     renderPdpReviews(id);
+    loadReviewsForProduct(id).then(function(changed){ if(changed && pdpCurrentId === id) renderPdpReviews(id); });
     pdpOverlay.classList.add('open');
     pushOverlayHistory();
   }
@@ -5962,14 +6192,8 @@
   function openSharedProductFromUrl(){
     var id = sharedProductIdFromUrl();
     if(!id) return;
-    var p = findProduct(id) || findProduct(Number(id));
-    if(!p){
-      showToast("That product is no longer available");
-      return;
-    }
-    // Open the product sheet. Deferred a tick so the storefront has painted
-    // first — closing the sheet then leaves the shopper on a real page.
-    setTimeout(function(){ openProduct(p.id); }, 60);
+    // Deferred a tick so the storefront has painted first; openProduct khud product fetch kar leta hai.
+    setTimeout(function(){ openProduct(Number(id)); }, 60);
   }
 
   if(shareOverlay){
@@ -7159,12 +7383,14 @@
     loadProfile();
     updateAccountNav();
     loadWishlist().then(refreshWishlistUI);
+    loadMyReviews();
   });
   sb.auth.getSession().then(({ data }) => {
     currentUser = userFromSupabase(data.session && data.session.user);
     loadProfile();
     updateAccountNav();
     loadWishlist().then(refreshWishlistUI);
+    loadMyReviews();
   });
 
   // Defensive cleanup: if the page ever loads with a leftover OAuth
@@ -7726,10 +7952,12 @@
   // ---- Kick everything off ----
   (async () => {
     const cached = readCatalogCache();
+    loadProductStore();
     if(cached){
       // 1) Turant cache se site dikha do — koi catalog download nahi
       applyCatalogData(cached.data);
       catalogVersion = cached.v != null ? String(cached.v) : null;
+      if(pstore.ver !== catalogVersion){ resetProductStore(catalogVersion); }
       renderStorefront();
       // 2) Background me sirf version check (~100 bytes)
       (async () => {
@@ -7737,15 +7965,22 @@
         const age = Date.now() - (cached.t || 0);
         let stale;
         if(ver !== null) stale = (ver !== catalogVersion) || age > CATALOG_MAX_AGE_MS;
-        else stale = age > CATALOG_NOMETA_MAX_AGE_MS; // catalog_meta table nahi bani
+        else stale = age > CATALOG_NOMETA_MAX_AGE_MS;
         if(stale){
           const fresh = await downloadCatalog(ver);
-          if(fresh._ok){ site = fresh; renderStorefront(); }
+          if(fresh._ok){
+            resetProductStore(catalogVersion);
+            site = fresh;
+            _cartPrimed = false;
+            renderStorefront();
+          }
         }
       })();
     } else {
-      // Pehli baar: poora download, phir cache me save
+      // Pehli baar: shell download, phir cache me save. Products section-wise aayenge.
+      resetProductStore(null);
       site = await downloadCatalog(null);
+      pstore.ver = catalogVersion;
       renderStorefront();
     }
     trackPageView();
