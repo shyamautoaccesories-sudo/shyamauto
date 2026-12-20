@@ -1630,6 +1630,293 @@
   const SUPABASE_ANON_KEY = 'sb_publishable_CNo_dLrIRcK5iwrBT_-MUA_vmw3L7v_';
   const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
+  // =====================================================================
+  // ADMIN LOCAL CACHE — bandwidth saver (sab data localStorage me)
+  //  * Admin panel kholte hi data localStorage se dikhta hai — network se
+  //    dobara download nahi hota (jab tak data purana na ho jaaye).
+  //  * Admin jab bhi kuch add/edit/delete kare, wo change TURANT localStorage
+  //    me save ho jaata hai (write-through) aur wahi se screen par dikhta hai.
+  //  * Realtime se aaya hua change (naya order, ticket, etc.) bhi seedha cache
+  //    me merge hota hai — poori table dobara download nahi hoti.
+  //  * Freshness: catalog = catalog_meta.version check (1 chhoti row) + max age;
+  //    orders/tickets/reviews = sirf naye rows laate hain (incremental);
+  //    baaki chhoti tables = time-based. "Sync" button se sab force refresh.
+  //  * Logout par cache saaf ho jaata hai (customer ka data device par na rahe).
+  // =====================================================================
+  // Time-based refresh band: data tabhi network se aata hai jab (1) cache khali ho,
+  // (2) catalog_meta.version badle (kisi ne catalog update kiya), ya (3) naye orders/tickets/reviews hon.
+  // Sirf analytics page views (bhari table) din me ek baar refresh hote hain.
+  const CACHE_TTL = {
+    catalog:  Infinity,
+    live:     Infinity,
+    small:    Infinity,
+    views:    24 * 60 * 60 * 1000
+  };
+  const AC = (function(){
+    const PREFIX = 'sa_admin_cache:';
+    const SORT = {
+      products:['id',1], categories:['id',1], brands:['id',1], product_brands:['id',1], bike_models:['id',1],
+      site_content:['id',1], orders:['created_at',-1], reviews:['created_at',-1], tickets:['created_at',-1],
+      discounts:['id',-1], delivery_zones:['prefix',1]
+    };
+    const mem = {};        // table -> { t, rows }
+    const timers = {};     // table -> persist timer
+    const validated = {};  // table -> true (is page-session me ek baar freshness check ho chuka)
+
+    function clone(x){
+      try{ return typeof structuredClone === 'function' ? structuredClone(x) : JSON.parse(JSON.stringify(x)); }
+      catch(e){ return JSON.parse(JSON.stringify(x)); }
+    }
+    function isDateStr(v){ return typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v); }
+    function sortRows(table, rows){
+      const sp = SORT[table]; if(!sp) return rows;
+      const k = sp[0], d = sp[1];
+      return rows.sort(function(a, b){
+        let x = a[k], y = b[k];
+        if(x === y) return 0;
+        if(x == null) return 1;
+        if(y == null) return -1;
+        if(isDateStr(x) && isDateStr(y)){ x = Date.parse(x); y = Date.parse(y); }
+        return (x < y ? -1 : x > y ? 1 : 0) * d;
+      });
+    }
+    function read(table){
+      if(mem[table]) return mem[table];
+      try{
+        const raw = localStorage.getItem(PREFIX + table);
+        if(!raw) return null;
+        const o = JSON.parse(raw);
+        if(!o || !Array.isArray(o.rows) || typeof o.t !== 'number') return null;
+        mem[table] = o;
+        return o;
+      }catch(e){ return null; }
+    }
+    function persist(table){
+      clearTimeout(timers[table]); delete timers[table];
+      const o = mem[table]; if(!o) return;
+      const key = PREFIX + table;
+      let str;
+      try{ str = JSON.stringify(o); }catch(e){ return; }
+      try{ localStorage.setItem(key, str); }
+      catch(e){
+        // Storage full — sabse bhari/optional page_views hata kar ek baar phir try
+        try{
+          if(table !== 'page_views') localStorage.removeItem(PREFIX + 'page_views');
+          localStorage.setItem(key, str);
+        }catch(e2){
+          // phir bhi nahi bana: purana (stale) cache na bache, isliye key hata do
+          try{ localStorage.removeItem(key); }catch(e3){}
+        }
+      }
+    }
+    function schedule(table){
+      clearTimeout(timers[table]);
+      timers[table] = setTimeout(function(){ persist(table); }, 250);
+    }
+    function flush(){ Object.keys(timers).forEach(persist); }
+
+    function mergeRows(table, incoming){
+      const c = read(table); if(!c) return;
+      const idx = new Map(c.rows.map(function(r, i){ return [String(r.id), i]; }));
+      incoming.forEach(function(n){
+        const key = String(n.id);
+        if(idx.has(key)) Object.assign(c.rows[idx.get(key)], n);
+        else { idx.set(key, c.rows.length); c.rows.push(n); }
+      });
+      sortRows(table, c.rows);
+      schedule(table);
+    }
+    function matchFilters(row, filters){
+      return filters.every(function(f){
+        const v = String(row[f.col]);
+        if(f.op === 'eq') return v === f.val;
+        if(f.op === 'neq') return v !== f.val;
+        if(f.op === 'in') return f.val.indexOf(v) !== -1;
+        return false;
+      });
+    }
+
+    const api = {
+      isCachedTable: function(t){ return Object.prototype.hasOwnProperty.call(SORT, t); },
+      has: function(t){ return !!read(t); },
+      age: function(t){ const c = read(t); return c ? c.t : 0; },
+      oldest: function(list){ return Math.min.apply(null, list.map(function(t){ return api.age(t); })); },
+      newest: function(t, col){
+        const c = read(t); if(!c) return null;
+        let best = null, bestMs = -Infinity;
+        c.rows.forEach(function(r){
+          const v = r[col]; if(!v) return;
+          const ms = Date.parse(v);
+          if(ms > bestMs){ bestMs = ms; best = v; }
+        });
+        return best;
+      },
+      isValidated: function(t){ return !!validated[t]; },
+      unvalidate: function(t){ delete validated[t]; },
+      setValidated: function(t){ validated[t] = true; },
+      resetValidation: function(){ Object.keys(validated).forEach(function(k){ delete validated[k]; }); },
+      // Screen par dikhane ke liye rows ki alag copy (UI code kuch badle toh cache na bigde)
+      get: function(t, noClone){
+        const c = read(t); if(!c) return [];
+        return noClone ? c.rows : clone(c.rows);
+      },
+      set: function(t, rows){
+        mem[t] = { t: Date.now(), rows: clone(rows || []) };
+        schedule(t);
+      },
+      drop: function(t){
+        delete mem[t]; delete validated[t]; clearTimeout(timers[t]); delete timers[t];
+        try{ localStorage.removeItem(PREFIX + t); }catch(e){}
+      },
+      patch: function(t, id, obj){
+        const c = read(t); if(!c) return;
+        const row = c.rows.find(function(r){ return String(r.id) === String(id); });
+        if(row){ Object.assign(row, clone(obj)); schedule(t); }
+      },
+      merge: function(t, rows){ if(rows && rows.length) mergeRows(t, clone(rows)); },
+      // Admin ka apna write (insert/update/delete) — turant cache me
+      applyWrite: function(t, op, payload, filters, data){
+        const c = read(t); if(!c) return;
+        try{
+          if(op === 'upsert'){ api.drop(t); return; } // bulk — agli load par ek baar fresh aa jaayega
+          if(op === 'insert'){
+            const arr = data == null ? null : (Array.isArray(data) ? data : [data]);
+            if(!arr || !arr.length){ api.drop(t); return; }
+            mergeRows(t, clone(arr));
+            return;
+          }
+          if(!filters || !filters.length){ api.drop(t); return; }
+          if(op === 'update'){
+            const patch = clone(payload || {});
+            c.rows.forEach(function(r){ if(matchFilters(r, filters)) Object.assign(r, patch); });
+          } else if(op === 'delete'){
+            c.rows = c.rows.filter(function(r){ return !matchFilters(r, filters); });
+          } else { api.drop(t); return; }
+          schedule(t);
+        }catch(e){ api.drop(t); }
+      },
+      // Realtime event (dusre device / customer / edge function ka change)
+      applyRealtime: function(t, p){
+        const c = read(t); if(!c || !p) return;
+        try{
+          if(p.eventType === 'DELETE'){
+            const id = p.old && p.old.id;
+            if(id == null){ api.drop(t); return; }
+            c.rows = c.rows.filter(function(r){ return String(r.id) !== String(id); });
+            schedule(t);
+          } else if(p.new){
+            mergeRows(t, [clone(p.new)]);
+          }
+        }catch(e){ api.drop(t); }
+      },
+      getCatalogVersion: function(){
+        try{ const m = JSON.parse(localStorage.getItem(PREFIX + '_meta') || 'null'); return m && m.catalogVersion != null ? String(m.catalogVersion) : null; }
+        catch(e){ return null; }
+      },
+      setCatalogVersion: function(v){
+        try{ localStorage.setItem(PREFIX + '_meta', JSON.stringify({ catalogVersion: v == null ? null : String(v) })); }catch(e){}
+      },
+      clearAll: function(){
+        Object.keys(mem).forEach(function(k){ delete mem[k]; });
+        Object.keys(timers).forEach(function(k){ clearTimeout(timers[k]); delete timers[k]; });
+        api.resetValidation();
+        try{
+          const keys = [];
+          for(let i = 0; i < localStorage.length; i++){
+            const k = localStorage.key(i);
+            if(k && k.indexOf(PREFIX) === 0) keys.push(k);
+          }
+          keys.forEach(function(k){ localStorage.removeItem(k); });
+        }catch(e){}
+      },
+      flush: flush
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', function(){ if(document.visibilityState === 'hidden') flush(); });
+    return api;
+  })();
+
+  // ---- Generic "cache ya network" helper (orders / tickets / reviews / discounts / zones / page_views) ----
+  // Return: null = sab theek, ya error object (cache hai toh wahi dikhta rahega).
+  const _acInflight = {};
+  function acEnsure(table, o){
+    if(_acInflight[table]) return _acInflight[table];
+    const run = (async function(){
+      const hit = AC.has(table);
+      if(hit && AC.isValidated(table)) return null;           // is session me already fresh
+      const full = async function(){
+        const r = await o.fetchAll();
+        if(r.error) return r.error;
+        AC.set(table, r.data || []);
+        AC.setValidated(table);
+        return null;
+      };
+      if(!hit) return await full();
+      AC.setValidated(table);
+      if(Date.now() - AC.age(table) > o.ttl) return await full();
+      if(o.incremental){
+        const newest = AC.newest(table, 'created_at');
+        if(!newest) return await full();
+        const r = await sb.from(table).select('*').gte('created_at', newest).order('created_at', { ascending: false });
+        if(r.error) return r.error;
+        AC.merge(table, r.data || []);
+      }
+      return null;
+    })();
+    _acInflight[table] = run;
+    const clear = function(){ delete _acInflight[table]; };
+    run.then(clear, clear);
+    return run;
+  }
+
+  // ---- Catalog (products, categories, brands, product_brands, bike_models, site_content) ----
+  const CATALOG_LIST = ['products','categories','brands','site_content','bike_models','product_brands'];
+  let _catInflight = null;
+  async function acFetchCatalogVersion(){
+    try{
+      const { data, error } = await sb.from('catalog_meta').select('version').eq('id', 1).maybeSingle();
+      if(error || !data) return null;
+      return String(data.version);
+    }catch(e){ return null; }
+  }
+  function acEnsureCatalog(){
+    if(_catInflight) return _catInflight;
+    _catInflight = (async function(){
+      const have = CATALOG_LIST.every(function(t){ return AC.has(t); });
+      if(have && AC.isValidated('catalog')) return;
+      let need = !have, sv = null;
+      if(have){
+        AC.setValidated('catalog');
+        if(Date.now() - AC.oldest(CATALOG_LIST) > CACHE_TTL.catalog) need = true;
+        else {
+          sv = await acFetchCatalogVersion();
+          if(sv !== null && sv !== AC.getCatalogVersion()) need = true;  // kisi aur ne catalog badla
+        }
+      }
+      if(!need) return;
+      if(sv === null) sv = await acFetchCatalogVersion();                // download se PEHLE ka version
+      const res = await Promise.all([
+        sb.from('products').select('*').order('id'),
+        sb.from('categories').select('*').order('id'),
+        sb.from('brands').select('*').order('id'),
+        sb.from('site_content').select('*').eq('id', 1).maybeSingle(),
+        sb.from('bike_models').select('*').order('id'),
+        sb.from('product_brands').select('*').order('id')
+      ]);
+      let allOk = true;
+      CATALOG_LIST.forEach(function(t, i){
+        const r = res[i];
+        if(r.error){ allOk = false; console.warn('catalog load failed:', t, r.error.message); return; }
+        AC.set(t, t === 'site_content' ? (r.data ? [r.data] : []) : (r.data || []));
+      });
+      if(allOk) AC.setCatalogVersion(sv);
+      else AC.unvalidate('catalog'); // dobara try ho sake
+    })();
+    const clear = function(){ _catInflight = null; };
+    _catInflight.then(clear, clear);
+    return _catInflight;
+  }
+
   // ---- Catalog version bump (storefront cache invalidate) ----
   // Admin jab bhi products / categories / brands / product_brands / site_content /
   // bike_models me insert-update-delete karta hai, ye ek chhota version number badha
@@ -1641,22 +1928,54 @@
   function bumpCatalogVersion(){
     clearTimeout(_catalogBumpT);
     _catalogBumpT = setTimeout(() => {
-      sb.from('catalog_meta').upsert({ id: 1, version: Date.now() }).then(() => {}, () => {});
+      const v = Date.now();
+      // Apna hi bump hai — cache already updated hai, isliye version yaad rakh lo (re-download nahi hoga)
+      sb.from('catalog_meta').upsert({ id: 1, version: v }).then((r) => { if(r && !r.error) AC.setCatalogVersion(v); }, () => {});
     }, 2000);
   }
+
+  // ---- Write-through: har successful write turant localStorage cache me ----
   (function(){
+    const RESERVED = ['select','order','limit','offset','columns','on_conflict'];
+    function readFilters(fb){
+      const url = fb && fb.url;
+      if(!url || !url.searchParams) return null;
+      const out = []; let bad = false;
+      url.searchParams.forEach(function(val, key){
+        if(RESERVED.indexOf(key) !== -1) return;
+        let m = /^(eq|neq)\.(.*)$/.exec(val);
+        if(m){ out.push({ col:key, op:m[1], val:m[2] }); return; }
+        m = /^in\.\((.*)\)$/.exec(val);
+        if(m){ out.push({ col:key, op:'in', val:m[1].split(',').map(function(x){ return x.replace(/^"|"$/g, ''); }) }); return; }
+        bad = true; // koi anjaan filter — cache par bharosa nahi, us table ko dobara fetch karenge
+      });
+      return bad ? null : out;
+    }
+    function hasSelect(fb){
+      try{ return fb.url.searchParams.has('select'); }catch(e){ return false; }
+    }
     const _from = sb.from.bind(sb);
     sb.from = function(table){
       const qb = _from(table);
-      if(CATALOG_TABLES.indexOf(table) === -1) return qb;
+      const isCat = CATALOG_TABLES.indexOf(table) !== -1;
+      const isCached = AC.isCachedTable(table);
+      if(!isCat && !isCached) return qb;
       ['insert','update','delete','upsert'].forEach(function(m){
         const orig = qb[m].bind(qb);
-        qb[m] = function(){
+        qb[m] = function(payload){
           const fb = orig.apply(null, arguments);
           const origThen = fb.then.bind(fb);
           fb.then = function(res, rej){
+            // Insert me server wali id/defaults cache ko chahiye — nayi row wapas mangwao
+            if(isCached && m === 'insert' && !hasSelect(fb)){ try{ fb.select(); }catch(e){} }
             return origThen(function(r){
-              if(r && !r.error) bumpCatalogVersion();
+              if(r && !r.error){
+                if(isCat) bumpCatalogVersion();
+                if(isCached){
+                  try{ AC.applyWrite(table, m, payload, readFilters(fb), r.data); }
+                  catch(e){ AC.drop(table); }
+                }
+              }
               return res ? res(r) : r;
             }, rej);
           };
@@ -1740,14 +2059,14 @@
 
   // ---- Load everything from Supabase ----
   async function loadSite(){
-    const [prodRes, catRes, brandRes, siteRes, modelRes, gearBrandRes] = await Promise.all([
-      sb.from('products').select('*').order('id'),
-      sb.from('categories').select('*').order('id'),
-      sb.from('brands').select('*').order('id'),
-      sb.from('site_content').select('*').eq('id', 1).maybeSingle(),
-      sb.from('bike_models').select('*').order('id'),
-      sb.from('product_brands').select('*').order('id')
-    ]);
+    // Pehle localStorage cache; network sirf tab jab cache nahi / purana ho (acEnsureCatalog dekhein)
+    await acEnsureCatalog();
+    const prodRes = { data: AC.get('products') };
+    const catRes = { data: AC.get('categories') };
+    const brandRes = { data: AC.get('brands') };
+    const siteRes = { data: AC.get('site_content')[0] || null };
+    const modelRes = { data: AC.get('bike_models') };
+    const gearBrandRes = { data: AC.get('product_brands') };
     const prodRows = prodRes.data && prodRes.data.length ? prodRes.data : defaultProducts.slice();
     const products = prodRows.map(p => ({
       id: p.id, name: p.name, cat: p.cat, brand: p.brand || null, price: Number(p.price), mrp: p.mrp != null ? Number(p.mrp) : null,
@@ -1816,8 +2135,10 @@
   if(!Array.isArray(site.certificates)) site.certificates = [];
 
   async function loadOrders(){
-    const { data, error } = await sb.from('orders').select('*').order('created_at', { ascending: false });
-    if(error){ showToast(error.message); return []; }
+    const err = await acEnsure('orders', { ttl: CACHE_TTL.live, incremental: true,
+      fetchAll: () => sb.from('orders').select('*').order('created_at', { ascending: false }) });
+    if(err && !AC.has('orders')){ showToast(err.message); return []; }
+    const data = AC.get('orders');
     return (data || []).map(o => ({
       id: o.id,
       customer: o.customer_name || 'Customer',
@@ -1847,25 +2168,28 @@
   }
 
   async function loadReviews(){
-    const { data, error } = await sb.from('reviews').select('*').order('created_at', { ascending: false });
-    if(error){ console.error('loadReviews', error); return []; }
-    return data || [];
+    const err = await acEnsure('reviews', { ttl: CACHE_TTL.live, incremental: true,
+      fetchAll: () => sb.from('reviews').select('*').order('created_at', { ascending: false }) });
+    if(err && !AC.has('reviews')){ console.error('loadReviews', err); return []; }
+    return AC.get('reviews');
   }
 
   async function loadTickets(){
-    const { data, error } = await sb.from('tickets').select('*').order('created_at', { ascending: false });
-    if(error){ showToast(error.message); return []; }
-    return data || [];
+    const err = await acEnsure('tickets', { ttl: CACHE_TTL.live, incremental: true,
+      fetchAll: () => sb.from('tickets').select('*').order('created_at', { ascending: false }) });
+    if(err && !AC.has('tickets')){ showToast(err.message); return []; }
+    return AC.get('tickets');
   }
 
   async function loadPageViews(){
     // This table is optional — if it hasn't been created yet (see the
     // Analytics setup note), we just show the storefront traffic section
     // as unavailable instead of throwing an error.
-    const { data, error } = await sb.from('page_views').select('created_at, session_id, referrer').order('created_at', { ascending: false }).limit(5000);
-    if(error){ pageViewsAvailable = false; return []; }
+    const err = await acEnsure('page_views', { ttl: CACHE_TTL.views, incremental: false,
+      fetchAll: () => sb.from('page_views').select('created_at, session_id, referrer').order('created_at', { ascending: false }).limit(5000) });
+    if(err && !AC.has('page_views')){ pageViewsAvailable = false; return []; }
     pageViewsAvailable = true;
-    return data || [];
+    return AC.get('page_views', true);
   }
 
   function showToast(msg){
@@ -1896,10 +2220,12 @@
     }
     document.getElementById('loginScreen').style.display = 'none';
     document.getElementById('adminShell').style.display = 'flex';
-    renderAll();
+    initialLoad();
   });
   document.getElementById('logoutBtn').addEventListener('click', async () => {
     await sb.auth.signOut();
+    loadedGroups.clear(); currentView = 'dashboard';
+    document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-dashboard'));
     document.getElementById('adminShell').style.display = 'none';
     document.getElementById('loginScreen').style.display = 'flex';
   });
@@ -1909,29 +2235,47 @@
     if(data.session && await isAdminUser(data.session.user.id)){
       document.getElementById('loginScreen').style.display = 'none';
       document.getElementById('adminShell').style.display = 'flex';
-      renderAll();
+      initialLoad();
     }
   });
 
   // ---- Realtime: keep admin view in sync if data changes elsewhere ----
   let _raT = null; const _raNeed = new Set();
+  let _bcT = null;
   function scheduleRenderAll(part){
+    // Jo section abhi khula hi nahi uska data download nahi karte — sirf badge count naya karte hain
+    if(!loadedGroups.has(part)){
+      clearTimeout(_bcT);
+      _bcT = setTimeout(async () => { await loadBadgeCounts(); if(loadedGroups.has('orders')) renderDashboard(); }, 800);
+      return;
+    }
     _raNeed.add(part);
     clearTimeout(_raT);
-    _raT = setTimeout(() => { const p = new Set(_raNeed); _raNeed.clear(); renderAll(p); }, 1500);
+    _raT = setTimeout(() => { const p = new Set(_raNeed); _raNeed.clear(); renderAll(p); }, 400); // ab network nahi, cache se render
   }
   sb.channel('admin-sync')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => scheduleRenderAll('site'))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, () => scheduleRenderAll('site'))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'brands' }, () => scheduleRenderAll('site'))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'product_brands' }, () => scheduleRenderAll('site'))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'site_content' }, () => scheduleRenderAll('site'))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => scheduleRenderAll('orders'))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, (p) => { AC.applyRealtime('products', p); scheduleRenderAll('site'); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, (p) => { AC.applyRealtime('categories', p); scheduleRenderAll('site'); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'brands' }, (p) => { AC.applyRealtime('brands', p); scheduleRenderAll('site'); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'product_brands' }, (p) => { AC.applyRealtime('product_brands', p); scheduleRenderAll('site'); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'site_content' }, (p) => { AC.applyRealtime('site_content', p); scheduleRenderAll('site'); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, (p) => { AC.applyRealtime('orders', p); scheduleRenderAll('orders'); })
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, (payload) => handleNewOrderInsert(payload.new))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'bike_models' }, () => scheduleRenderAll('site'))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, () => scheduleRenderAll('tickets'))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'reviews' }, () => scheduleRenderAll('reviews'))
-    .subscribe();
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'bike_models' }, (p) => { AC.applyRealtime('bike_models', p); scheduleRenderAll('site'); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, (p) => { AC.applyRealtime('tickets', p); scheduleRenderAll('tickets'); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'reviews' }, (p) => { AC.applyRealtime('reviews', p); scheduleRenderAll('reviews'); })
+    .subscribe((status) => {
+      // Internet/socket toot kar wapas judne par beech ke changes miss ho sakte hain —
+      // tab freshness dobara check karo (sirf naya/zaroori data download hoga)
+      if(status === 'SUBSCRIBED'){
+        if(_rtWasUp && document.getElementById('adminShell').style.display === 'flex'){
+          AC.resetValidation();
+          loadBadgeCounts().then(() => renderAll());
+        }
+        _rtWasUp = true;
+      }
+    });
+  let _rtWasUp = false;
 
   // ---- Sidebar (mobile drawer) ----
   function openSidebar(){
@@ -1965,10 +2309,21 @@
     'products':'grp-products', 'bikemodels':'grp-products', 'catbrand':'grp-products'
   };
 
+  function runViewHooks(name){
+    if(name === 'certification'){ try{ renderCertificates(); }catch(e){} }
+    if(name === 'analytics') renderAnalytics();
+    if(name === 'delivery'){ renderDelivery(); startDeliveryAutoPoll(); }
+    if(name === 'settings'){ renderSettings(); fillDeliverySettings(); }
+    if(name === 'inventory') renderInventory();
+    if(name === 'orders') markOrdersSeen();
+    if(name === 'orders-history') renderOrdersHistory();
+    if(name === 'payouts') renderPayouts();
+  }
+
   // ---- Nav ----
   function goView(name){
     document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-    if(name === 'certification'){ try{ renderCertificates(); }catch(e){} }
+    currentView = name;
     const target = document.getElementById('view-' + name);
     if(target) target.classList.add('active');
 
@@ -1980,26 +2335,90 @@
 
     closeSidebar();
     window.scrollTo(0,0);
-    if(name === 'analytics') renderAnalytics();
-    if(name === 'delivery'){ renderDelivery(); startDeliveryAutoPoll(); } else { stopDeliveryAutoPoll(); }
-    if(name === 'settings'){ renderSettings(); fillDeliverySettings(); }
-    if(name === 'inventory') renderInventory();
-    if(name === 'orders') markOrdersSeen();
-    if(name === 'orders-history') renderOrdersHistory();
-    if(name === 'payouts') renderPayouts();
+    if(name !== 'delivery') stopDeliveryAutoPoll();
+    // Section ka data (agar pehli baar khol rahe hain) load karke hi uske render hooks chalte hain
+    loadViewData(name).then(() => { if(currentView === name) runViewHooks(name); });
   }
 
   // ---- Render everything ----
+  // =====================================================================
+  // LAZY SECTIONS — sirf wahi data load hota hai jo admin ne khola ho.
+  // Login par sirf Dashboard ka data (orders) + sidebar badges ke chhote COUNT
+  // (koi rows download nahi). Baaki section pehli baar kholne par load hota hai
+  // aur localStorage me save ho jaata hai; agli baar wahi se aata hai.
+  // =====================================================================
+  const loadedGroups = new Set();
+  const GROUP_LOADERS = {
+    site:      async () => { site = await loadSite(); },
+    zones:     async () => { await loadDeliveryZones(); },
+    orders:    async () => { orders = await loadOrders(); },
+    tickets:   async () => { tickets = await loadTickets(); },
+    reviews:   async () => { reviews = await loadReviews(); },
+    discounts: async () => { discounts = await loadDiscounts(); },
+    views:     async () => { pageViews = await loadPageViews(); }
+  };
+  // Kaun sa section kholne par kaun sa data chahiye
+  const VIEW_GROUPS = {
+    'dashboard':['orders'],
+    'orders':['orders'], 'orders-history':['orders'], 'orders-abandoned':['orders'],
+    'delivery':['orders'], 'payouts':[],
+    'products':['site'], 'inventory':['site'], 'bikemodels':['site'], 'catbrand':['site'],
+    'banners':['site'], 'certification':['site'],
+    'settings':['site','zones'],
+    'discounts':['discounts'],
+    'tickets':['tickets'],
+    'reviews':['reviews','site'],
+    'analytics':['orders','site','views']
+  };
+  let currentView = 'dashboard';
+  async function loadViewData(name){
+    const need = (VIEW_GROUPS[name] || []).filter(g => !loadedGroups.has(g));
+    if(!need.length) return;
+    showToast('Loading...');
+    await renderAll(new Set(need));
+  }
+
+  // Sidebar badges / dashboard cards ke liye sirf COUNT (rows nahi) — jo section abhi khula nahi
+  const badgeCounts = {};
+  async function loadBadgeCounts(){
+    const count = async (table, f) => {
+      try{
+        let q = sb.from(table).select('id', { count: 'exact', head: true });
+        if(f) q = f(q);
+        const { count: c, error } = await q;
+        return error ? null : c;
+      }catch(e){ return null; }
+    };
+    const jobs = [];
+    if(!loadedGroups.has('site')){
+      if(AC.has('products')) badgeCounts.products = AC.get('products', true).length;
+      else jobs.push(count('products').then(c => { if(c != null) badgeCounts.products = c; }));
+      if(AC.has('categories')) badgeCounts.categories = AC.get('categories', true).length;
+      else jobs.push(count('categories').then(c => { if(c != null) badgeCounts.categories = c; }));
+      if(AC.has('bike_models')) badgeCounts.bikeModels = AC.get('bike_models', true).length;
+      else jobs.push(count('bike_models').then(c => { if(c != null) badgeCounts.bikeModels = c; }));
+    }
+    if(!loadedGroups.has('tickets')) jobs.push(count('tickets', q => q.neq('status', 'Closed')).then(c => { if(c != null) badgeCounts.tickets = c; }));
+    if(!loadedGroups.has('reviews')) jobs.push(count('reviews', q => q.is('admin_reply', null).eq('status', 'Published')).then(c => { if(c != null) badgeCounts.reviews = c; }));
+    await Promise.all(jobs);
+  }
+  function badgeVal(key, group, fn){
+    if(loadedGroups.has(group)) return fn();
+    return badgeCounts[key] != null ? badgeCounts[key] : '–';
+  }
+
+  async function initialLoad(){
+    // Login ke baad: sirf Dashboard (orders) + chhote counts
+    await Promise.all([loadBadgeCounts(), renderAll(new Set(['orders']))]);
+    renderDashboard();
+  }
+
   async function renderAll(only){
-    // only = optional Set: kaunsa data dobara laana hai. Khali ho to sab (pehle jaisa).
-    const need = k => !only || only.has(k);
-    if(need('site')) site = await loadSite();
-    if(need('zones')) await loadDeliveryZones();
-    if(need('orders')) orders = await loadOrders();
-    if(need('tickets')) tickets = await loadTickets();
-    if(need('reviews')) reviews = await loadReviews();
-    if(need('discounts')) discounts = await loadDiscounts();
-    if(need('views')) pageViews = await loadPageViews();
+    // only = jin groups ko load/reload karna hai (cache se). Khali ho to jo groups khule hain wahi.
+    const targets = only ? Array.from(only) : Array.from(loadedGroups);
+    await Promise.all(targets.map(async g => {
+      if(GROUP_LOADERS[g]){ await GROUP_LOADERS[g](); loadedGroups.add(g); }
+    }));
     renderDashboard();
     renderProductList();
     renderBannerForm();
@@ -2020,18 +2439,18 @@
   }
 
   function renderDashboard(){
-    document.getElementById('statProducts').textContent = site.products.length;
-    document.getElementById('statCategories').textContent = site.categories.length;
+    document.getElementById('statProducts').textContent = badgeVal('products','site',()=>site.products.length);
+    document.getElementById('statCategories').textContent = badgeVal('categories','site',()=>site.categories.length);
     document.getElementById('statOrders').textContent = orders.length;
     const revenue = orders.reduce((s,o)=>s+o.total,0);
     document.getElementById('statRevenue').textContent = '₹' + revenue.toLocaleString('en-IN');
     document.getElementById('badgeOrders').textContent = getCurrentOrders().length;
-    document.getElementById('badgeProducts').textContent = site.products.length;
-    document.getElementById('badgeCategories').textContent = site.categories.length;
-    document.getElementById('badgeBikeModels').textContent = site.bikeModels.length;
-    document.getElementById('badgeTickets').textContent = tickets.filter(t => t.status !== 'Closed').length;
+    document.getElementById('badgeProducts').textContent = badgeVal('products','site',()=>site.products.length);
+    document.getElementById('badgeCategories').textContent = badgeVal('categories','site',()=>site.categories.length);
+    document.getElementById('badgeBikeModels').textContent = badgeVal('bikeModels','site',()=>site.bikeModels.length);
+    document.getElementById('badgeTickets').textContent = badgeVal('tickets','tickets',()=>tickets.filter(t => t.status !== 'Closed').length);
     const rvBadge = document.getElementById('badgeReviews');
-    if(rvBadge) rvBadge.textContent = reviews.filter(r => !r.admin_reply && r.status === 'Published').length;
+    if(rvBadge) rvBadge.textContent = badgeVal('reviews','reviews',()=>reviews.filter(r => !r.admin_reply && r.status === 'Published').length);
 
     const newOrders = getNewOrders();
     document.getElementById('sideDashboardDot').style.display = newOrders.length ? 'block' : 'none';
@@ -4233,9 +4652,10 @@
   let editingDiscountId = null;
 
   async function loadDiscounts(){
-    const { data, error } = await sb.from('discounts').select('*').order('id', { ascending: false });
-    if(error){ console.warn('discounts table not available yet:', error.message); return []; }
-    return data || [];
+    const err = await acEnsure('discounts', { ttl: CACHE_TTL.small, incremental: false,
+      fetchAll: () => sb.from('discounts').select('*').order('id', { ascending: false }) });
+    if(err && !AC.has('discounts')){ console.warn('discounts table not available yet:', err.message); return []; }
+    return AC.get('discounts');
   }
 
   function discountStatusInfo(d){
@@ -5405,8 +5825,9 @@
   var editingZoneId = null;
 
   async function loadDeliveryZones(){
-    var r = await sb.from("delivery_zones").select("*").order("prefix", { ascending: true });
-    deliveryZones = Array.isArray(r && r.data) ? r.data : [];
+    await acEnsure('delivery_zones', { ttl: CACHE_TTL.small, incremental: false,
+      fetchAll: function(){ return sb.from("delivery_zones").select("*").order("prefix", { ascending: true }); } });
+    deliveryZones = AC.get('delivery_zones');
     return deliveryZones;
   }
 
@@ -5763,6 +6184,7 @@
     const t = tickets.find(x => x.id === activeTicketId);
     if(t){
       t.messages = [...(t.messages||[]), { sender: 'admin', text, at: new Date().toISOString() }];
+      AC.patch('tickets', activeTicketId, { messages: t.messages }); // RPC ka change bhi turant cache me
       renderTicketThread(t);
       renderTickets();
     }
